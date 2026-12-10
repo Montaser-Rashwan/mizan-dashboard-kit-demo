@@ -11,25 +11,53 @@ async function buildColors() {
   const collections = await figma.variables.getLocalVariableCollectionsAsync();
   let col = collections.find((c) => c.name === 'Mizan');
   if (!col) col = figma.variables.createVariableCollection('Mizan');
-  // Mode 1 is the default mode. Rename it to Light and add Dark.
-  col.renameMode(col.modes[0].modeId, 'Light');
-  let darkMode = col.modes.find((m) => m.name === 'Dark');
-  if (!darkMode) darkMode = { modeId: col.addMode('Dark') };
+
+  // The first mode is the default one; that is Light. Renaming is safe on every plan.
+  const lightNamed = col.modes.find((m) => m.name === 'Light');
+  const lightModeId = lightNamed ? lightNamed.modeId : col.modes[0].modeId;
+  if (!lightNamed) {
+    try {
+      col.renameMode(lightModeId, 'Light');
+    } catch (e) {
+      // keep the default name; the values are what matter
+    }
+  }
+
+  // Build every colour variable with its Light value first, so a failure further
+  // down (for example adding a second mode on a free plan) never leaves the
+  // collection empty. Existing variables in the Mizan collection are reused and
+  // their values updated instead of duplicated.
   const existing = await figma.variables.getLocalVariablesAsync('COLOR');
   const names = Object.keys(TOKENS.color.light);
   let made = 0;
+  const vars = {};
   for (const name of names) {
     let v = existing.find((x) => x.name === name && x.variableCollectionId === col.id);
     if (!v) {
       v = figma.variables.createVariable(name, col, 'COLOR');
       made++;
     }
-    const light = TOKENS.color.light[name].$value.hex;
-    const dark = (TOKENS.color.dark[name] || TOKENS.color.light[name]).$value.hex;
-    v.setValueForMode(col.modes[0].modeId, rgb(light));
-    v.setValueForMode(darkMode.modeId, rgb(dark));
+    vars[name] = v;
+    v.setValueForMode(lightModeId, rgb(TOKENS.color.light[name].$value.hex));
   }
-  return made;
+
+  // Dark is a second mode in the same collection. Figma Free allows one mode per
+  // collection, so addMode throws there; carry on with Light only.
+  let darkModeId = null;
+  try {
+    const darkNamed = col.modes.find((m) => m.name === 'Dark');
+    darkModeId = darkNamed ? darkNamed.modeId : col.addMode('Dark');
+  } catch (e) {
+    darkModeId = null;
+  }
+  if (darkModeId) {
+    for (const name of names) {
+      const dark = (TOKENS.color.dark[name] || TOKENS.color.light[name]).$value.hex;
+      vars[name].setValueForMode(darkModeId, rgb(dark));
+    }
+  }
+
+  return { made, total: names.length, dark: !!darkModeId };
 }
 
 async function buildType() {
@@ -72,7 +100,12 @@ async function loadFonts() {
     const colors = await buildColors();
     const types = await buildType();
     const fontNote = FONT_OK.Regular ? '' : ' (IBM Plex Sans Arabic not installed in this file, text styles use the default font)';
-    figma.notify('Mizan: ' + colors + ' colour variables and ' + types + ' text styles added.' + fontNote, { timeout: 8000 });
+    const darkNote = colors.dark ? '' : ' (Dark mode needs a paid Figma plan)';
+    const modeNote = colors.dark ? 'Light + Dark' : 'Light only';
+    figma.notify(
+      'Mizan: ' + colors.total + ' colour variables (' + colors.made + ' new, ' + modeNote + ') and ' + types + ' text styles added.' + darkNote + fontNote,
+      { timeout: 12000 }
+    );
   } catch (e) {
     figma.notify('Mizan failed: ' + e.message, { error: true, timeout: 10000 });
   }
