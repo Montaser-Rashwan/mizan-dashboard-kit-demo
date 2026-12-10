@@ -60,37 +60,92 @@ async function buildColors() {
   return { made, total: names.length, dark: !!darkModeId };
 }
 
+const IBM = 'IBM Plex Sans Arabic';
+
 async function buildType() {
   const styles = await figma.getLocalTextStylesAsync();
   let made = 0;
+  let skipped = 0;
   for (const [name, def] of Object.entries(TOKENS.typography)) {
     if (!def.$value || !def.$value.fontSize) continue;
     const styleName = 'Mizan/' + name;
     let s = styles.find((x) => x.name === styleName);
-    if (!s) {
+    const isNew = !s;
+    if (isNew) {
       s = figma.createTextStyle();
       s.name = styleName;
-      made++;
     }
+
+    // Pick the font: IBM Plex Sans Arabic when it is available, otherwise the
+    // file's default (Inter). Either way it has to be loaded before the style
+    // can be written to.
     const wantStyle = def.$value.fontWeight >= 600 ? 'SemiBold' : 'Regular';
-    if (FONT_OK[wantStyle]) s.fontName = { family: 'IBM Plex Sans Arabic', style: wantStyle };
-    s.fontSize = parseInt(def.$value.fontSize, 10);
-    s.lineHeight = { unit: 'PERCENT', value: Math.round(Number(def.$value.lineHeight) * 100) };
-    s.letterSpacing = { unit: 'PIXELS', value: 0 };
+    let target = { family: IBM, style: wantStyle };
+    if (!FONT_OK[wantStyle]) {
+      target = FONT_OK.InterRegular ? { family: 'Inter', style: 'Regular' } : s.fontName || null;
+    }
+
+    let loaded = false;
+    if (target) {
+      try {
+        await figma.loadFontAsync(target);
+        loaded = true;
+      } catch (e) {
+        loaded = false;
+      }
+    }
+    if (!loaded) {
+      skipped++;
+      if (isNew) {
+        try {
+          s.remove();
+        } catch (e) {}
+      }
+      continue;
+    }
+
+    // An existing style may still sit on another font; load that too before writing.
+    if (s.fontName && (s.fontName.family !== target.family || s.fontName.style !== target.style)) {
+      try {
+        await figma.loadFontAsync(s.fontName);
+      } catch (e) {}
+    }
+
+    try {
+      s.fontName = target;
+      s.fontSize = parseInt(def.$value.fontSize, 10);
+      s.lineHeight = { unit: 'PERCENT', value: Math.round(Number(def.$value.lineHeight) * 100) };
+      s.letterSpacing = { unit: 'PIXELS', value: 0 };
+      if (isNew) made++;
+    } catch (e) {
+      skipped++;
+      if (isNew) {
+        try {
+          s.remove();
+        } catch (e2) {}
+      }
+    }
   }
-  return made;
+  return { made, skipped };
 }
 
-const FONT_OK = { Regular: false, SemiBold: false };
+const FONT_OK = { Regular: false, SemiBold: false, InterRegular: false };
 
 async function loadFonts() {
   for (const style of ['Regular', 'SemiBold']) {
     try {
-      await figma.loadFontAsync({ family: 'IBM Plex Sans Arabic', style });
+      await figma.loadFontAsync({ family: IBM, style });
       FONT_OK[style] = true;
     } catch (e) {
       FONT_OK[style] = false;
     }
+  }
+  // Fallback for files without IBM Plex Sans Arabic: Figma's default font.
+  try {
+    await figma.loadFontAsync({ family: 'Inter', style: 'Regular' });
+    FONT_OK.InterRegular = true;
+  } catch (e) {
+    FONT_OK.InterRegular = false;
   }
 }
 
@@ -99,11 +154,12 @@ async function loadFonts() {
     await loadFonts();
     const colors = await buildColors();
     const types = await buildType();
-    const fontNote = FONT_OK.Regular ? '' : ' (IBM Plex Sans Arabic not installed in this file, text styles use the default font)';
+    const fontNote = FONT_OK.Regular ? '' : FONT_OK.InterRegular ? ' (IBM Plex Sans Arabic not installed here, text styles use Inter; install it for the intended result)' : '';
+    const skipNote = types.skipped ? ' ' + types.skipped + ' text styles skipped: font not available.' : '';
     const darkNote = colors.dark ? '' : ' (Dark mode needs a paid Figma plan)';
     const modeNote = colors.dark ? 'Light + Dark' : 'Light only';
     figma.notify(
-      'Mizan: ' + colors.total + ' colour variables (' + colors.made + ' new, ' + modeNote + ') and ' + types + ' text styles added.' + darkNote + fontNote,
+      'Mizan: ' + colors.total + ' colour variables (' + colors.made + ' new, ' + modeNote + ') and ' + types.made + ' text styles added.' + skipNote + darkNote + fontNote,
       { timeout: 12000 }
     );
   } catch (e) {
